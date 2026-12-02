@@ -3,6 +3,8 @@
 
   python lc.py today                  re-solves due, unlogged solutions, next problems
   python lc.py next [-n 5] [-p graphs]
+  python lc.py start two-sum -e       approach, complexity and test cases, committed before coding
+  python lc.py verify two-sum         run your test cases against small changes to your accepted code
   python lc.py log two-sum -m 18 -H 0 -c 4 --note "store complement -> index while scanning"
   python lc.py log rate-limiter --track design -m 60 -c 3 --note "..."
   python lc.py stats                  rebuild the README stats block
@@ -15,10 +17,13 @@ this tool never writes code there, only approach.md notes next to it.
 from __future__ import annotations
 
 import argparse
+import ast
+import concurrent.futures
 import csv
 import datetime as dt
 import html
 import json
+import math
 import os
 import re
 import subprocess
@@ -70,6 +75,10 @@ PATTERNS = {
     "design": "Data Structure Design",
 }
 DIFFICULTIES = ("Easy", "Medium", "Hard")
+# File types LeetSync writes for an accepted submission.
+CODE_EXTS = {".py", ".java", ".cpp", ".cc", ".c", ".cs", ".js", ".ts", ".go", ".rs", ".kt",
+             ".swift", ".rb", ".scala", ".php", ".dart", ".ex", ".erl", ".rkt"}
+MIN_CASES = 3  # test cases the notes need before an attempt can be logged
 LOG_FIELDS = ["date", "track", "id", "slug", "title", "difficulty", "pattern", "kind",
               "minutes", "hints", "assisted", "confidence", "box", "next_review", "note"]
 ROADMAP_FIELDS = ["order", "pattern", "id", "slug", "title", "difficulty"]
@@ -161,8 +170,8 @@ def parse_slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
 
-def leetsync_dirs(root: Path, cfg: dict) -> dict[str, tuple[str, Path]]:
-    """Map slug -> (problem number, folder) for folders LeetSync created."""
+def problem_dirs(root: Path, cfg: dict) -> dict[str, tuple[str, Path]]:
+    """Map slug -> (problem number, folder) for every solutions/<id>-<slug>/ folder."""
     base = root / cfg["solutions_dir"]
     found = {}
     if base.is_dir():
@@ -171,6 +180,21 @@ def leetsync_dirs(root: Path, cfg: dict) -> dict[str, tuple[str, Path]]:
             if child.is_dir() and m:
                 found[m.group(2)] = (m.group(1), child)
     return found
+
+
+def solution_files(folder: Path) -> list[Path]:
+    """Accepted code LeetSync wrote (<slug>.<ext>), one file per language used."""
+    return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix in CODE_EXTS)
+
+
+def is_synced(folder: Path) -> bool:
+    """LeetSync has pushed an accept here. A folder holding only approach.md is a plan."""
+    return (folder / "README.md").exists() or bool(solution_files(folder))
+
+
+def leetsync_dirs(root: Path, cfg: dict) -> dict[str, tuple[str, Path]]:
+    """Map slug -> (problem number, folder) for folders LeetSync created."""
+    return {slug: v for slug, v in problem_dirs(root, cfg).items() if is_synced(v[1])}
 
 
 def parse_leetsync_readme(folder: Path) -> tuple[str, str] | None:
@@ -217,9 +241,9 @@ def resolve_problem(root: Path, cfg: dict, slug: str, args) -> dict:
         if p["slug"] == slug:
             info.update(id=p["id"], title=p["title"], difficulty=p["difficulty"],
                         pattern=p["pattern"])
-    synced = leetsync_dirs(root, cfg).get(slug)
+    synced = problem_dirs(root, cfg).get(slug)
     if synced:
-        info["id"] = synced[0]  # came from LeetCode itself, so it wins over the roadmap
+        info["id"] = synced[0]  # LeetSync's (or start's) folder name wins over the roadmap
         meta = parse_leetsync_readme(synced[1])
         if meta:
             info["title"] = meta[0] or info["title"]
@@ -421,19 +445,128 @@ def attempt_row(row: dict) -> str:
             f"{row['confidence']}/5 | {row['next_review']} |")
 
 
-def update_approach(root: Path, cfg: dict, row: dict) -> Path:
-    folder = root / cfg["solutions_dir"] / f"{row['id']}-{row['slug']}"
-    path = folder / "approach.md"
-    insight = row["note"] or ("<!-- One or two sentences, in my own words: "
-                              "the observation that makes it work. -->")
+INSIGHT_PLACEHOLDER = ("<!-- One or two sentences, in my own words: "
+                       "the observation that makes it work. -->")
+COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+CASES_RE = re.compile(r"^[ \t]*```cases[ \t]*\n(.*?)^[ \t]*```", re.S | re.M)
+ARG_NAME_RE = re.compile(r"(^|,)\s*[A-Za-z_]\w*\s*=(?!=)\s*")  # "nums = [1,2], k = 3" -> "[1,2],3"
+COACH_RE = re.compile(r"^\W*coach note:", re.I)
+NO_EXPECTED = object()  # a test case written without "-> expected"
+
+
+def approach_file(root: Path, cfg: dict, pid: str, slug: str) -> Path:
+    return root / cfg["solutions_dir"] / f"{pid}-{slug}" / "approach.md"
+
+
+def ensure_approach(root: Path, cfg: dict, info: dict, note: str = "") -> Path:
+    """The problem's approach.md, created from the template if it's missing.
+    A note fills the key insight while it's still the template's placeholder."""
+    path = approach_file(root, cfg, info["id"], info["slug"])
     if not path.exists():
-        folder.mkdir(parents=True, exist_ok=True)
-        text = render_template(root, "approach.md", {
-            "id": row["id"], "title": row["title"], "slug": row["slug"],
-            "difficulty": row["difficulty"],
-            "pattern": PATTERNS.get(row["pattern"], row["pattern"]), "insight": insight})
-    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_text(path, render_template(root, "approach.md", {
+            "id": info["id"], "title": info["title"], "slug": info["slug"],
+            "difficulty": info["difficulty"],
+            "pattern": PATTERNS.get(info["pattern"], info["pattern"]),
+            "insight": note or INSIGHT_PLACEHOLDER}))
+    elif note:
         text = read_text(path)
+        if INSIGHT_PLACEHOLDER in text:
+            write_text(path, text.replace(INSIGHT_PLACEHOLDER, note, 1))
+    return path
+
+
+def note_sections(text: str) -> dict[str, str]:
+    """'## Heading' (lowercased) -> the text under it."""
+    found, current = {}, None
+    for line in text.split("\n"):
+        m = re.match(r"##\s+(.*?)\s*$", line)
+        if m:
+            current = m.group(1).lower()
+            found[current] = []
+        elif current is not None:
+            found[current].append(line)
+    return {heading: "\n".join(lines) for heading, lines in found.items()}
+
+
+def his_words(text: str) -> str:
+    """What's left of a section without comments, the cases block and Coach note lines."""
+    text = CASES_RE.sub("", COMMENT_RE.sub("", text))
+    return "\n".join(line for line in text.split("\n")
+                     if line.strip() and not COACH_RE.match(line)).strip()
+
+
+def case_lines(text: str) -> list[str]:
+    """The lines of the notes' ```cases block, without blanks and # comments."""
+    m = CASES_RE.search(COMMENT_RE.sub("", text))
+    if not m:
+        return []
+    return [line.strip() for line in m.group(1).split("\n")
+            if line.strip() and not line.strip().startswith("#")]
+
+
+def parse_case(line: str) -> tuple[list, object]:
+    """'[2,7,11,15], 9 -> [0,1]' -> ([[2, 7, 11, 15], 9], [0, 1]). LeetCode writes its inputs as
+    JSON, so that's the notation; 'nums = [2,7,11,15], target = 9' (as its examples show) works too.
+    The '-> expected' part is optional."""
+    left, arrow, right = line.rpartition("->")
+    if not arrow:
+        left, right = line, ""
+    for inputs in (left.strip(), ARG_NAME_RE.sub(r"\1", left.strip())):
+        try:
+            args = json.loads("[" + inputs + "]")
+            break
+        except json.JSONDecodeError as exc:
+            error = exc.msg
+    else:
+        raise LcError(f"test case `{line}`: can't read the inputs ({error}). Write them the way "
+                      'LeetCode does: [1,2,3], "text", true, null')
+    if not right.strip():
+        return args, NO_EXPECTED
+    try:
+        return args, json.loads(right.strip())
+    except json.JSONDecodeError as exc:
+        raise LcError(f"test case `{line}`: can't read the expected value ({exc.msg})") from None
+
+
+def explain_back_gaps(text: str) -> list[str]:
+    """What the notes still need before an attempt can be logged. Coach notes don't count."""
+    parts = note_sections(text)
+    gaps = []
+    if not his_words(parts.get("key insight", "")):
+        gaps.append("key insight: one or two sentences on why it works")
+    if not his_words(parts.get("approach", "")):
+        gaps.append("approach: the steps, the way you'd say them in an interview")
+    complexity = COMMENT_RE.sub("", parts.get("complexity", ""))
+    for label in ("time", "space"):
+        m = re.search(rf"^\W*{label}\s*:(.*)$", complexity, re.I | re.M)
+        if not m or not m.group(1).strip():
+            gaps.append(f"complexity: {label}")
+    count = len(case_lines(text))
+    if count < MIN_CASES:
+        gaps.append(f"test cases: {count} of {MIN_CASES}, chosen before coding")
+    return gaps
+
+
+def record_verification(path: Path, line: str) -> None:
+    """Add a dated result line under '## Verification', creating it above '## Attempts'."""
+    lines = read_text(path).rstrip("\n").split("\n")
+    if "## Verification" in lines:
+        end = lines.index("## Verification") + 1
+        while end < len(lines) and not lines[end].startswith("## "):
+            end += 1
+        while lines[end - 1].strip() == "":
+            end -= 1
+        lines.insert(end, line)
+    else:
+        at = next((i for i, text in enumerate(lines) if text.strip() == "## Attempts"), len(lines))
+        lines[at:at] = ["## Verification", line, ""]
+    write_text(path, "\n".join(lines) + "\n")
+
+
+def update_approach(root: Path, cfg: dict, row: dict) -> Path:
+    path = ensure_approach(root, cfg, row, row["note"])
+    text = read_text(path)
     lines = text.rstrip("\n").split("\n")
     header = next((i for i, line in enumerate(lines) if line.startswith("| Date | Kind")), None)
     if header is None:
@@ -503,6 +636,416 @@ def git_commit(root: Path, paths: list[Path], message: str, push: bool) -> None:
             print("pushed")
 
 
+def git_dirty(root: Path, path: Path) -> bool:
+    """True if the file has changes git hasn't committed (or this isn't a git repo)."""
+    result = git(root, "status", "--porcelain", "--", path.relative_to(root).as_posix(),
+                 check=False)
+    return result.returncode != 0 or bool(result.stdout.strip())
+
+
+# ---------------------------------------------------------------- verify: a mutation check
+#
+# A test suite is only as good as the bugs it would catch. verify makes small changes to the
+# accepted code, one at a time (flip a comparison, delete a guard, nudge a constant, swap and/or),
+# and runs every changed copy (a "mutant") on your own test cases. A mutant whose output differs
+# on some case was caught. One that gives the same answers on every case got through: either
+# there's an input you didn't think of, or the change can't matter (an "equivalent mutant").
+
+# Names LeetCode's Python 3 environment provides without imports.
+VERIFY_PRELUDE = '''
+from typing import *
+import bisect, collections, copy, functools, heapq, itertools, math, operator, random, re, string, sys
+from bisect import *
+from collections import *
+from functools import *
+from heapq import *
+from itertools import *
+from math import *
+
+
+class ListNode:
+    def __init__(self, val=0, next=None):
+        self.val = val
+        self.next = next
+
+
+class TreeNode:
+    def __init__(self, val=0, left=None, right=None):
+        self.val = val
+        self.left = left
+        self.right = right
+'''
+
+# Runs in a fresh interpreter: reads {prelude, source, method, cases} on stdin, calls
+# Solution().<method>(*args) once per case, prints {method, results, seconds} as JSON.
+VERIFY_RUNNER = r'''
+import inspect, io, json, sys, time, typing
+payload = json.loads(sys.stdin.read())
+real_stdout, sys.stdout = sys.stdout, io.StringIO()  # the solution may print
+
+
+def done(obj):
+    real_stdout.write(json.dumps(obj))
+    real_stdout.flush()
+    raise SystemExit(0)
+
+
+ns = {"__name__": "solution"}
+exec(payload["prelude"], ns)
+ListNode, TreeNode = ns["ListNode"], ns["TreeNode"]
+try:
+    exec(compile(payload["source"], "solution.py", "exec"), ns)
+except Exception as exc:
+    done({"error": "%s: %s" % (type(exc).__name__, exc)})
+cls = ns.get("Solution")
+if not isinstance(cls, type):
+    done({"error": "no class Solution in the file"})
+name = payload["method"]
+if not name:
+    public = [k for k, v in vars(cls).items() if callable(v) and not k.startswith("_")]
+    if not public:
+        done({"error": "class Solution has no public method"})
+    name = public[0]
+fn = getattr(cls, name, None)
+if fn is None:
+    done({"error": "class Solution has no method %s" % name})
+try:
+    hints = typing.get_type_hints(fn, ns)
+except Exception:
+    hints = dict(getattr(fn, "__annotations__", {}))
+params = list(inspect.signature(fn).parameters)[1:]
+in_place = "return" in hints and hints["return"] in (None, type(None))  # "Do not return anything"
+
+
+def build_list(values):
+    head = None
+    for value in reversed(values or []):
+        head = ListNode(value, head)
+    return head
+
+
+def build_tree(values):
+    if not values or values[0] is None:
+        return None
+    root = TreeNode(values[0])
+    queue, i = [root], 1
+    for node in queue:
+        if i >= len(values):
+            break
+        if values[i] is not None:
+            node.left = TreeNode(values[i])
+            queue.append(node.left)
+        i += 1
+        if i < len(values) and values[i] is not None:
+            node.right = TreeNode(values[i])
+            queue.append(node.right)
+        i += 1
+    return root
+
+
+def to_native(value, hint):
+    if hint is ListNode:
+        return build_list(value)
+    if hint is TreeNode:
+        return build_tree(value)
+    origin, args = typing.get_origin(hint), typing.get_args(hint)
+    if origin is typing.Union:
+        for arg in args:
+            if arg is not type(None):
+                return to_native(value, arg)
+    if origin is list and args and isinstance(value, list):
+        return [to_native(v, args[0]) for v in value]
+    return value
+
+
+def to_plain(obj, budget=[200000]):
+    budget[0] -= 1
+    if budget[0] < 0:
+        return "..."
+    if isinstance(obj, ListNode):
+        values = []
+        while obj is not None and len(values) < 10000:
+            values.append(to_plain(obj.val))
+            obj = obj.next
+        return values
+    if isinstance(obj, TreeNode):
+        values, queue = [], [obj]
+        for node in queue:
+            if len(queue) > 20000:
+                break
+            if node is None:
+                values.append(None)
+            else:
+                values.append(to_plain(node.val))
+                queue += [node.left, node.right]
+        while values and values[-1] is None:
+            values.pop()
+        return values
+    if isinstance(obj, (list, tuple)):
+        return [to_plain(v) for v in obj]
+    if isinstance(obj, (set, frozenset)):
+        items = [to_plain(v) for v in obj]
+        try:
+            return sorted(items)
+        except TypeError:
+            return items
+    if isinstance(obj, dict):
+        return {str(k): to_plain(v) for k, v in obj.items()}
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    return repr(obj)
+
+
+results, start = [], time.perf_counter()
+for case in payload["cases"]:
+    args = [to_native(value, hints.get(p)) for value, p in zip(case, params)] + case[len(params):]
+    try:
+        result = getattr(cls(), name)(*args)
+        if in_place and result is None and args:
+            result = args[0]
+        results.append([True, to_plain(result)])
+    except RecursionError:
+        results.append([False, "RecursionError: maximum recursion depth exceeded"])
+    except Exception as exc:
+        results.append([False, "%s: %s" % (type(exc).__name__, str(exc)[:120])])
+done({"method": name, "results": results, "seconds": time.perf_counter() - start})
+'''
+
+MAX_MUTANTS = 200
+SWAP_BINOP = {ast.Add: ast.Sub, ast.Sub: ast.Add, ast.Mult: ast.FloorDiv, ast.FloorDiv: ast.Mult,
+              ast.Div: ast.Mult, ast.Mod: ast.FloorDiv, ast.Pow: ast.Mult, ast.LShift: ast.RShift,
+              ast.RShift: ast.LShift, ast.BitAnd: ast.BitOr, ast.BitOr: ast.BitAnd,
+              ast.BitXor: ast.BitAnd}
+# Each comparison gets its off-by-one twin first, then its opposite.
+SWAP_CMP = {ast.Lt: [ast.LtE, ast.GtE], ast.LtE: [ast.Lt, ast.Gt], ast.Gt: [ast.GtE, ast.LtE],
+            ast.GtE: [ast.Gt, ast.Lt], ast.Eq: [ast.NotEq], ast.NotEq: [ast.Eq],
+            ast.In: [ast.NotIn], ast.NotIn: [ast.In], ast.Is: [ast.IsNot], ast.IsNot: [ast.Is]}
+
+
+def snippet(node: ast.AST, limit: int = 70) -> str:
+    text = ast.unparse(node).split("\n")[0]
+    return text if len(text) <= limit else text[:limit - 3] + "..."
+
+
+class Mutator(ast.NodeTransformer):
+    """Walks a solution in a fixed order. With target -1 it lists every change it could make;
+    with target i it makes only the i-th one, so mutant i differs from the original in one place."""
+
+    def __init__(self, source: str, target: int = -1):
+        self.lines = source.split("\n")
+        self.target = target
+        self.count = 0
+        self.sites: list[tuple[int, str]] = []
+
+    def take(self, node: ast.AST, describe) -> bool:
+        index = self.count
+        self.count += 1
+        if self.target < 0:
+            self.sites.append((getattr(node, "lineno", 0), describe()))
+        return index == self.target
+
+    def line(self, node: ast.AST) -> str:
+        text = self.lines[node.lineno - 1].strip() if 0 < node.lineno <= len(self.lines) else ""
+        return text if len(text) <= 70 else text[:67] + "..."
+
+    def delete(self, node: ast.stmt):
+        what = "the whole `" + snippet(node) + "` block" if isinstance(node, ast.If) \
+            else "`" + snippet(node) + "`"
+        if self.take(node, lambda: f"line {node.lineno}: deleted {what}"):
+            return ast.copy_location(ast.Pass(), node)
+        return None
+
+    # Only function and class bodies are mutated: not signatures, defaults or decorators.
+    def visit_FunctionDef(self, node):
+        node.body = [self.visit(stmt) for stmt in node.body]
+        return node
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ClassDef(self, node):
+        node.body = [self.visit(stmt) for stmt in node.body]
+        return node
+
+    def visit_Expr(self, node):
+        value = node.value
+        if isinstance(value, ast.Constant):  # a docstring
+            return node
+        if isinstance(value, ast.Call):
+            name = getattr(value.func, "id", None) or getattr(value.func, "attr", None)
+            if name in ("print", "setrecursionlimit"):  # deleting these never changes an answer
+                return node
+        return self.delete(node) or self.generic_visit(node)
+
+    def visit_Break(self, node):
+        return self.delete(node) or node
+
+    visit_Continue = visit_Break
+
+    def visit_If(self, node):
+        test = node.test
+        if isinstance(test, ast.Compare) and isinstance(test.left, ast.Name) \
+                and test.left.id == "__name__":
+            return node  # local test code
+        gone = self.delete(node)
+        if gone:
+            return gone
+        if not isinstance(test, (ast.Compare, ast.UnaryOp)) and self.take(
+                node, lambda: f"line {node.lineno}: `if {snippet(test)}:` -> "
+                              f"`if not ({snippet(test)}):`"):
+            node.test = ast.UnaryOp(op=ast.Not(), operand=test)
+            return node
+        return self.generic_visit(node)
+
+    def visit_AugAssign(self, node):
+        gone = self.delete(node)
+        if gone:
+            return gone
+        alt = SWAP_BINOP.get(type(node.op))
+        if alt and self.take(node, lambda: f"line {node.lineno}: `{snippet(node)}` -> "
+                             f"`{snippet(ast.AugAssign(node.target, alt(), node.value))}`"):
+            node.op = alt()
+            return node
+        return self.generic_visit(node)
+
+    def visit_Compare(self, node):
+        for i, op in enumerate(node.ops):
+            for alt in SWAP_CMP.get(type(op), []):
+                def describe(i=i, alt=alt):
+                    ops = list(node.ops)
+                    ops[i] = alt()
+                    changed = ast.Compare(node.left, ops, node.comparators)
+                    return f"line {node.lineno}: `{snippet(node)}` -> `{snippet(changed)}`"
+                if self.take(node, describe):
+                    node.ops = list(node.ops)
+                    node.ops[i] = alt()
+                    return node
+        return self.generic_visit(node)
+
+    def visit_BoolOp(self, node):
+        alt = ast.Or if isinstance(node.op, ast.And) else ast.And
+        if self.take(node, lambda: f"line {node.lineno}: `{snippet(node)}` -> "
+                                   f"`{snippet(ast.BoolOp(alt(), node.values))}`"):
+            node.op = alt()
+            return node
+        return self.generic_visit(node)
+
+    def visit_BinOp(self, node):
+        alt = SWAP_BINOP.get(type(node.op))
+        if alt and self.take(node, lambda: f"line {node.lineno}: `{snippet(node)}` -> "
+                             f"`{snippet(ast.BinOp(node.left, alt(), node.right))}`"):
+            node.op = alt()
+            return node
+        return self.generic_visit(node)
+
+    def visit_UnaryOp(self, node):
+        if isinstance(node.op, (ast.Not, ast.USub, ast.Invert)) and self.take(
+                node, lambda: f"line {node.lineno}: `{snippet(node)}` -> `{snippet(node.operand)}`"):
+            return node.operand
+        return self.generic_visit(node)
+
+    def visit_Call(self, node):
+        func = node.func
+        if isinstance(func, ast.Attribute) and func.attr == "setrecursionlimit":
+            return node
+        if isinstance(func, ast.Name) and func.id in ("min", "max"):
+            alt = "max" if func.id == "min" else "min"
+            if self.take(node, lambda: f"line {node.lineno}: `{func.id}(` -> `{alt}(` in "
+                                       f"`{self.line(node)}`"):
+                node.func = ast.copy_location(ast.Name(alt, ast.Load()), func)
+                return node
+        return self.generic_visit(node)
+
+    def visit_Constant(self, node):
+        value = node.value
+        if isinstance(value, bool):
+            new = not value
+        elif isinstance(value, int):
+            new = 1 if value == 0 else 0 if value == 1 else value + 1
+        else:
+            return node
+        if self.take(node, lambda: f"line {node.lineno}: {value!r} -> {new!r} in "
+                                   f"`{self.line(node)}`"):
+            return ast.copy_location(ast.Constant(new), node)
+        return node
+
+
+def mutation_sites(source: str) -> list[tuple[int, str]]:
+    mutator = Mutator(source)
+    mutator.visit(ast.parse(source))
+    return mutator.sites
+
+
+def mutant_source(source: str, index: int) -> str:
+    tree = Mutator(source, target=index).visit(ast.parse(source))
+    return ast.unparse(ast.fix_missing_locations(tree))
+
+
+def run_solution(source: str, method: str | None, cases: list[list], timeout: float) -> dict:
+    """Run the code in a fresh, isolated interpreter. Returns {method, results, seconds} or {error}."""
+    payload = json.dumps({"prelude": VERIFY_PRELUDE, "source": source, "method": method,
+                          "cases": cases})
+    try:
+        proc = subprocess.run([sys.executable, "-I", "-c", VERIFY_RUNNER], input=payload,
+                              capture_output=True, text=True, encoding="utf-8", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {"error": "timed out"}
+    try:
+        return json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        lines = proc.stderr.strip().splitlines()
+        return {"error": lines[-1] if lines else f"crashed (exit code {proc.returncode})"}
+
+
+def outcome(result: list) -> tuple:
+    """An output to compare across mutants: the value, or just the exception's type."""
+    ok, value = result
+    return (True, json.dumps(value, sort_keys=True)) if ok else (False, value.split(":")[0])
+
+
+def same_answer(got, expected) -> bool:
+    if isinstance(got, float) or isinstance(expected, float):
+        try:
+            return math.isclose(got, expected, rel_tol=1e-5, abs_tol=1e-5)
+        except TypeError:
+            return False
+    if isinstance(got, list) and isinstance(expected, list):
+        return len(got) == len(expected) and all(map(same_answer, got, expected))
+    return got == expected
+
+
+def any_order(got, expected) -> bool:
+    """Same items in a different order, which LeetCode often accepts."""
+    if not (isinstance(got, list) and isinstance(expected, list)):
+        return False
+    return sorted(json.dumps(x, sort_keys=True) for x in got) == \
+        sorted(json.dumps(x, sort_keys=True) for x in expected)
+
+
+def verify_solution(source: str, cases: list[list], method: str | None = None,
+                    timeout: float | None = None) -> dict:
+    """Run the original, then every mutant, on the same inputs."""
+    try:
+        sites = mutation_sites(source)
+    except SyntaxError as exc:
+        raise LcError(f"couldn't parse the solution: {exc}") from None
+    base = run_solution(source, method, cases, timeout=60)
+    if "error" in base:
+        raise LcError(f"your accepted code didn't run here: {base['error']}")
+    expected = [outcome(r) for r in base["results"]]
+    limit = timeout or 2.0 + 20 * base["seconds"]
+    picked = sites[:MAX_MUTANTS]
+
+    def caught(index: int) -> bool:
+        run = run_solution(mutant_source(source, index), base["method"], cases, limit)
+        return "error" in run or [outcome(r) for r in run["results"]] != expected
+
+    workers = max(1, min(8, os.cpu_count() or 2))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        hits = list(pool.map(caught, range(len(picked))))
+    return {"method": base["method"], "results": base["results"], "sites": picked, "caught": hits,
+            "skipped": len(sites) - len(picked)}
+
+
 # ---------------------------------------------------------------- commands
 
 def cmd_log(args, root: Path, cfg: dict) -> None:
@@ -525,6 +1068,7 @@ def cmd_log(args, root: Path, cfg: dict) -> None:
 
     rows = load_log(root)
     touched = []
+    gaps = []
     if track == "algo":
         info = resolve_problem(root, cfg, slug, args)
         if not info["id"]:
@@ -532,6 +1076,23 @@ def cmd_log(args, root: Path, cfg: dict) -> None:
                           "Pass --id N (the number before the title on LeetCode).")
         if info["difficulty"] and info["difficulty"] not in DIFFICULTIES:
             raise LcError(f"--difficulty must be one of {', '.join(DIFFICULTIES)}")
+        # Explain-back gate: no log until the notes say, in his words, why it works.
+        notes = {"id": info["id"], "slug": slug, "title": info["title"],
+                 "difficulty": info["difficulty"], "pattern": info["pattern"] or "other"}
+        path = approach_file(root, cfg, info["id"], slug)
+        if args.edit:
+            ensure_approach(root, cfg, notes, args.note or "")
+            open_editor(root, path)
+        elif args.note and path.exists():
+            ensure_approach(root, cfg, notes, args.note)
+        gaps = explain_back_gaps(read_text(path)) if path.exists() else ["no notes yet (approach.md)"]
+        if gaps and not args.skip_gate:
+            raise LcError(
+                f"explain-back first. {path.relative_to(root).as_posix()} still needs:\n"
+                + "\n".join(f"  - {gap}" for gap in gaps)
+                + f"\nWrite them in your own words (add -e to open the file; python lc.py start {slug} -e"
+                  " does it before coding), then log again. To log anyway, add --skip-gate; the"
+                  " commit will say what was skipped.")
         previous = [r for r in rows if r["track"] == "algo" and r["slug"] == slug]
         prev_box = int(previous[-1]["box"]) if previous else None
         box = next_box(prev_box, hints, args.assisted, args.confidence)
@@ -555,7 +1116,7 @@ def cmd_log(args, root: Path, cfg: dict) -> None:
     append_log(root, row)
     write_readme_stats(root, cfg)
     touched += [root / "log.csv", root / "README.md"]
-    if args.edit:
+    if args.edit and track != "algo":
         open_editor(root, touched[0])
 
     if track == "algo":
@@ -567,6 +1128,8 @@ def cmd_log(args, root: Path, cfg: dict) -> None:
                    f" · {row['minutes']}m · {plural(hints, 'hint')}"
                    f"{' + saw solution' if args.assisted else ''} · conf {row['confidence']}/5")
         body = f"Next re-solve: {row['next_review']}"
+        if gaps:  # only reachable with --skip-gate
+            body += "\nExplain-back skipped: " + "; ".join(gaps)
     else:
         print(f"logged {TRACK_NAMES[track]} session '{row['title']}' -> {touched[0].relative_to(root)}")
         subject = f"log: {TRACK_NAMES[track].lower()} session · {row['title']} · {row['minutes']}m"
@@ -578,6 +1141,122 @@ def cmd_log(args, root: Path, cfg: dict) -> None:
         message += "\n\n" + "\n".join(args.trailer)
     push = cfg.get("auto_push", True) and not args.no_push
     git_commit(root, touched, message, push)
+
+
+def cmd_start(args, root: Path, cfg: dict) -> None:
+    """Write the plan before the code: approach, complexity and test cases, committed first."""
+    slug = parse_slug(args.problem)
+    if not slug:
+        raise LcError("give a problem slug or URL")
+    if not args.no_pull:
+        git_pull(root)
+    info = resolve_problem(root, cfg, slug, args)
+    if not info["id"]:
+        raise LcError(f"couldn't find the LeetCode number for '{slug}'. "
+                      "Pass --id N (the number before the title on LeetCode).")
+    notes = {"id": info["id"], "slug": slug, "title": info["title"],
+             "difficulty": info["difficulty"], "pattern": info["pattern"] or "other"}
+    path = approach_file(root, cfg, info["id"], slug)
+    created = not path.exists()
+    ensure_approach(root, cfg, notes)
+    if args.edit:
+        open_editor(root, path)
+    rel = path.relative_to(root).as_posix()
+    text = read_text(path)
+    count = len(case_lines(text))
+    has_plan = bool(his_words(note_sections(text).get("approach", "")))
+    print(f"{'created' if created else 'using'} {rel}")
+    if not has_plan and not count:
+        print(f"Before you code, write your approach, its complexity and at least {MIN_CASES} test "
+              f"cases there.\nThen run python lc.py start {slug} again to commit the plan "
+              "(or add -e to open the file now).")
+        return
+    print(f"plan: {'approach' if has_plan else 'no approach yet'}, {plural(count, 'test case')}")
+    if count < MIN_CASES:
+        print(f"tip: {MIN_CASES} or more cases, picked to catch a wrong solution, not just the examples")
+    if args.no_commit:
+        return
+    if not git_dirty(root, path):
+        print("plan already committed")
+        return
+    message = (f"plan: {info['id']}. {info['title']} · {plural(count, 'test case')} before coding"
+               "\n\nWritten before the first submit: the approach, its complexity and the test cases.")
+    if args.trailer:
+        message += "\n\n" + "\n".join(args.trailer)
+    git_commit(root, [path], message, cfg.get("auto_push", True) and not args.no_push)
+
+
+def cmd_verify(args, root: Path, cfg: dict) -> None:
+    """His test cases against small changes to his accepted code (Python solutions)."""
+    slug = parse_slug(args.problem)
+    if not args.no_pull:
+        git_pull(root)
+    found = problem_dirs(root, cfg).get(slug)
+    if not found:
+        raise LcError(f"no solutions/<id>-{slug}/ folder yet. Run python lc.py start {slug} "
+                      "before coding; LeetSync adds the code after the accept.")
+    pid, folder = found
+    code = solution_files(folder)
+    python = [p for p in code if p.suffix == ".py"]
+    if not python:
+        if code:
+            raise LcError(f"verify runs Python solutions so far, and this one is {code[0].name}. "
+                          "Paste your cases into LeetCode's Testcase panel instead.")
+        raise LcError(f"no accepted code in {folder.relative_to(root).as_posix()}/ yet. LeetSync "
+                      "pushes it a minute or so after the accept; pull again.")
+    notes = folder / "approach.md"
+    lines = case_lines(read_text(notes)) if notes.exists() else []
+    if not lines:
+        raise LcError(f"no test cases yet. Add them to the ```cases block in "
+                      f"{notes.relative_to(root).as_posix()}, one per line: inputs -> expected")
+    cases = [parse_case(line) for line in lines]
+    title = resolve_problem(root, cfg, slug, args)["title"]
+    print(f"{pid}. {title}: checking {plural(len(cases), 'test case')} against "
+          f"{python[0].relative_to(root).as_posix()}...")
+    report = verify_solution(read_text(python[0]), [inputs for inputs, _ in cases], args.method,
+                             args.timeout)
+
+    print(f"\nYour cases against your accepted code ({report['method']}):")
+    diffs = 0
+    for i, (line, (_, expected), (ok, value)) in enumerate(zip(lines, cases, report["results"]), 1):
+        got = json.dumps(value) if ok else value
+        if not ok:
+            print(f"  {i}. ERROR  {line}\n            your code raises {value}")
+            diffs += 1
+        elif expected is NO_EXPECTED:
+            print(f"  {i}. ran    {line}\n            returns {got} (no expected value written)")
+        elif same_answer(value, expected):
+            print(f"  {i}. ok     {line}")
+        else:
+            diffs += 1
+            print(f"  {i}. DIFF   {line}\n            your code returns {got}. Which one is right?")
+            if any_order(value, expected):
+                print("            (same items in another order: fine if any order is accepted)")
+    if diffs:
+        print("  A DIFF means the expectation or the code is wrong for that input. Running the "
+              "input on LeetCode shows the official answer.")
+
+    total, caught = len(report["caught"]), sum(report["caught"])
+    percent = round(100 * caught / total) if total else 100
+    print(f"\nMutation check: {plural(total, 'small change')} to your code, one at a time; "
+          f"your cases caught {caught} ({percent}%).")
+    if report["skipped"]:
+        print(f"({report['skipped']} more possible changes weren't tried.)")
+    survivors = [desc for (_, desc), hit in zip(report["sites"], report["caught"]) if not hit]
+    if survivors:
+        which = "This one" if len(survivors) == 1 else f"These {len(survivors)}"
+        print(f"{which} got through. For each, find an input where the changed code would answer "
+              "differently and add it to your cases, or write in approach.md why the change can't "
+              "matter:")
+        for desc in survivors:
+            print(f"  - {desc}")
+    elif total:
+        print("Every change was caught.")
+    if args.record and total:
+        today = local_today(cfg).isoformat()
+        record_verification(notes, f"- {today} · lc.py verify: {plural(len(cases), 'test case')} "
+                                   f"caught {caught} of {total} mutants ({percent}%)")
+        print(f"\nrecorded in {notes.relative_to(root).as_posix()}; lc.py log commits it")
 
 
 def cmd_today(args, root: Path, cfg: dict) -> None:
@@ -611,10 +1290,19 @@ def cmd_today(args, root: Path, cfg: dict) -> None:
     if unlogged:
         print("\nSynced by LeetSync but not logged yet:")
         for pid, slug in unlogged:
-            print(f"  {pid}-{slug}  ->  python lc.py log {slug} -m MIN -H HINTS -c CONF")
+            print(f"  {pid}-{slug}  ->  python lc.py verify {slug}, then "
+                  f"python lc.py log {slug} -m MIN -H HINTS -c CONF")
+
+    started = [(pid, slug) for slug, (pid, folder) in problem_dirs(root, cfg).items()
+               if slug not in logged and not is_synced(folder) and (folder / "approach.md").exists()]
+    if started:
+        print("\nStarted, not accepted yet:")
+        for pid, slug in started:
+            print(f"  {pid}-{slug}  (plan in approach.md; after the accept: python lc.py verify {slug})")
 
     print("\nNext on the roadmap:")
-    for p in next_problems(load_roadmap(root), rows, n=3, synced=set(leetsync_dirs(root, cfg))):
+    busy = set(leetsync_dirs(root, cfg)) | {slug for _, slug in started}
+    for p in next_problems(load_roadmap(root), rows, n=3, synced=busy):
         print(f"  {p['id']}. {p['title']} ({p['difficulty']}, {PATTERNS.get(p['pattern'], p['pattern'])})"
               f"  https://leetcode.com/problems/{p['slug']}/")
 
@@ -769,9 +1457,30 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--date", help="YYYY-MM-DD, if logging an earlier day's practice")
     p.add_argument("-e", "--edit", action="store_true",
                    help="open the notes file in your editor before committing")
+    p.add_argument("--skip-gate", action="store_true",
+                   help="log even though approach.md isn't finished (the commit says so)")
     p.add_argument("--trailer", action="append", help="extra line for the commit message")
     p.add_argument("--no-commit", action="store_true")
     p.add_argument("--no-push", action="store_true")
+    p.add_argument("--no-pull", action="store_true")
+
+    p = sub.add_parser("start", help="approach, complexity and test cases, committed before coding")
+    p.add_argument("problem", help="LeetCode slug or URL")
+    p.add_argument("-e", "--edit", action="store_true", help="open approach.md in your editor")
+    p.add_argument("-p", "--pattern", help="pattern key (roadmap problems fill this in)")
+    p.add_argument("--id", help="LeetCode problem number, if it can't be found")
+    p.add_argument("--title", help="override the title")
+    p.add_argument("--difficulty", choices=DIFFICULTIES)
+    p.add_argument("--trailer", action="append", help="extra line for the commit message")
+    p.add_argument("--no-commit", action="store_true")
+    p.add_argument("--no-push", action="store_true")
+    p.add_argument("--no-pull", action="store_true")
+
+    p = sub.add_parser("verify", help="run your test cases against small changes to your code")
+    p.add_argument("problem", help="LeetCode slug or URL")
+    p.add_argument("--method", help="the Solution method to call, if it picks the wrong one")
+    p.add_argument("--timeout", type=float, help="seconds per changed copy (default: scaled)")
+    p.add_argument("--record", action="store_true", help="add the result to approach.md")
     p.add_argument("--no-pull", action="store_true")
 
     sub.add_parser("stats", help="rebuild the README stats block")
@@ -781,8 +1490,8 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-COMMANDS = {"today": cmd_today, "next": cmd_next, "log": cmd_log, "stats": cmd_stats,
-            "check": cmd_check, "doctor": cmd_doctor}
+COMMANDS = {"today": cmd_today, "next": cmd_next, "start": cmd_start, "verify": cmd_verify,
+            "log": cmd_log, "stats": cmd_stats, "check": cmd_check, "doctor": cmd_doctor}
 
 
 def main(argv: list[str] | None = None, root: Path = ROOT) -> int:
