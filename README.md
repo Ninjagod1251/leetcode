@@ -2,7 +2,7 @@
 
 One problem a day, logged honestly.
 
-Accepted LeetCode submissions sync into [`solutions/`](solutions) automatically through [LeetSync](https://github.com/3ba2ii/LeetSync). Each one gets an `approach.md` in my own words: the pattern, the key insight, complexity, and what tripped me up. A small CLI, [`lc.py`](lc.py), schedules from-scratch re-solves with spaced repetition, so a problem counts as learned only once I can solve it again cold. Hints and peeks at solutions are logged too.
+Accepted LeetCode submissions sync into [`solutions/`](solutions) automatically through [LeetSync](https://github.com/3ba2ii/LeetSync). Each one gets an `approach.md` in my own words: the pattern, the key insight, complexity, the test cases I wrote before coding, and what tripped me up. A small CLI, [`lc.py`](lc.py), schedules from-scratch re-solves with spaced repetition, so a problem counts as learned only once I can solve it again cold. Hints and peeks at solutions are logged too.
 
 <!-- lc:stats:start -->
 [![LeetCode stats](https://leetcard.jacoblin.cool/chippenkales?ext=heatmap)](https://leetcode.com/u/chippenkales/)
@@ -42,9 +42,9 @@ Accepted LeetCode submissions sync into [`solutions/`](solutions) automatically 
 
 ## How I practice
 
-1. **Attempt cold.** About 25 minutes (40 for a Hard) before any help, and the approach and its complexity said out loud before any code.
+1. **Attempt cold.** About 25 minutes (40 for a Hard) before any help. Before any code: the approach, its complexity, and at least three test cases picked to catch a wrong solution. `lc.py start` commits them before the first submit, so the history shows the tests came first.
 2. **Hints come one rung at a time:** a nudge, then the pattern, then the key insight, then pseudocode. Every rung is counted. Seeing a full solution is logged as assisted and puts the problem back on a one-day re-solve.
-3. **After an accept:** state the insight in one sentence, fill in `approach.md`, and log time, hints and confidence.
+3. **After an accept:** `lc.py verify` runs my test cases against small changes to my accepted code, one at a time (mutation testing). A change my cases don't catch is an input I didn't think of. Then I state the insight in one sentence, finish `approach.md`, and log time, hints and confidence. The log won't record an attempt until the notes are written.
 4. **Re-solve on a schedule:** 1, 3, 7, 14, 30, 60, then 120 days. A clean, confident re-solve moves a problem up the ladder; needing a hint moves it down.
 5. **One practical session a week** in [`practical/`](practical): code design, debugging an unfamiliar codebase, building against API docs, an AI-assisted round, or a timed mock interview.
 
@@ -64,6 +64,8 @@ Accepted LeetCode submissions sync into [`solutions/`](solutions) automatically 
 
 ```bash
 python lc.py today              # re-solves due, unlogged solutions, next problems
+python lc.py start two-sum -e   # approach, complexity and test cases, committed before coding
+python lc.py verify two-sum --record            # my test cases vs small changes to my code
 python lc.py log two-sum -m 18 -H 0 -c 4 -n "store complement -> index while scanning"
 python lc.py log two-sum -m 18 -H 0 -c 4 -e     # same, but open approach.md to write notes first
 python lc.py log rate-limiter -t design -m 60 -c 3 -n "settle the API before the data structure"
@@ -72,4 +74,4 @@ python lc.py stats              # rebuild the stats above
 python lc.py doctor --online    # check git identity, config, and the roadmap against LeetCode
 ```
 
-`-m` is minutes, `-H` hint rungs used, `-c` confidence from 1 (lost) to 5 (could teach it), and `-a` means I saw a solution. Logging commits the notes, the log and this README, then pushes.
+`-m` is minutes, `-H` hint rungs used, `-c` confidence from 1 (lost) to 5 (could teach it), and `-a` means I saw a solution. Logging commits the notes, the log and this README, then pushes. It refuses until `approach.md` has the key insight, approach, time and space, and three or more test cases; `--skip-gate` logs anyway and says so in the commit. `verify` runs Python solutions; for other languages I paste the cases into LeetCode's Testcase panel.
